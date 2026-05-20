@@ -48,6 +48,8 @@ type Client struct {
 	FullName      string
 	Phone         string
 	CurrentPoints int
+	DiscountMode  string // "standard" or "fixed"
+	FixedRate     int    // баллов за 1 кг при fixed mode
 }
 
 type Transaction struct {
@@ -1100,6 +1102,11 @@ func (a *App) handleClientView(w http.ResponseWriter, r *http.Request, sess *Ses
 		http.Error(w, "Invalid ID", http.StatusBadRequest)
 		return
 	}
+	client, _ := getClientByID(r.Context(), id)
+	if client == nil {
+		http.NotFound(w, r)
+		return
+	}
 	message := ""
 	if r.Method == http.MethodPost {
 		r.ParseForm()
@@ -1133,15 +1140,19 @@ func (a *App) handleClientView(w http.ResponseWriter, r *http.Request, sess *Ses
 			kg, _ := strconv.Atoi(r.FormValue("kg_amount"))
 			if kg <= 0 {
 				message = "Неверный вес"
-			} else if kg < 25 {
+			} else if client.DiscountMode == "standard" && kg < 25 {
 				message = "Надо ввести больше 25 кг"
 			} else {
-				pts := calculatePointsFromKg(kg)
-				_, err := applyPointsChange(r.Context(), id, sess, "accrual_by_kg", pts, kg, ip, ua)
-				if err != nil {
-					message = "Ошибка"
+				pts := calculatePointsFromKg(kg, client)
+				if pts == 0 {
+					message = "Неверный вес"
 				} else {
-					message = fmt.Sprintf("Начислено %d баллов", pts)
+					_, err := applyPointsChange(r.Context(), id, sess, "accrual_by_kg", pts, kg, ip, ua)
+					if err != nil {
+						message = "Ошибка"
+					} else {
+						message = fmt.Sprintf("Начислено %d баллов", pts)
+					}
 				}
 			}
 
@@ -1169,15 +1180,37 @@ func (a *App) handleClientView(w http.ResponseWriter, r *http.Request, sess *Ses
 					message = fmt.Sprintf("Списано %d баллов", pts)
 				}
 			}
+		case "update_discount":
+			if sess.Role != "admin" {
+				message = "Только админ"
+			} else {
+				mode := r.FormValue("discount_mode")
+				rate, _ := strconv.Atoi(r.FormValue("fixed_rate"))
+				if mode != "standard" && mode != "fixed" {
+					message = "Неверный режим"
+				} else if mode == "fixed" && rate <= 0 {
+					message = "Укажите ставку (баллов за кг)"
+				} else {
+					if err := updateClientDiscount(r.Context(), id, mode, rate); err != nil {
+						message = "Ошибка сохранения"
+					} else {
+						message = "Режим скидки обновлён"
+					}
+				}
+			}
+		}
+		// перезагружаем клиента, чтобы показать актуальный баланс/режим
+		if fresh, _ := getClientByID(r.Context(), id); fresh != nil {
+			client = fresh
 		}
 	}
 
-	client, _ := getClientByID(r.Context(), id)
-	if client == nil {
-		http.NotFound(w, r)
-		return
-	}
 	history, _ := getClientHistory(r.Context(), id, 20)
+
+	discountLabel := "Стандартный"
+	if client.DiscountMode == "fixed" {
+		discountLabel = fmt.Sprintf("Фикс. %d бал/кг", client.FixedRate)
+	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	msgHTML := ""
@@ -1193,6 +1226,16 @@ func (a *App) handleClientView(w http.ResponseWriter, r *http.Request, sess *Ses
 
 	editForm := ""
 	if sess.Role == "admin" {
+		selStd, selFixed := "", ""
+		if client.DiscountMode == "fixed" {
+			selFixed = "selected"
+		} else {
+			selStd = "selected"
+		}
+		showFixed := "none"
+		if client.DiscountMode == "fixed" {
+			showFixed = "block"
+		}
 		editForm = fmt.Sprintf(`
         <div class="card mb-3 shadow-sm border-secondary">
           <div class="card-header bg-secondary text-white"><h2 class="h6 mb-0">✏️ Редактирование</h2></div>
@@ -1205,7 +1248,29 @@ func (a *App) handleClientView(w http.ResponseWriter, r *http.Request, sess *Ses
               <button type="submit" class="btn btn-secondary w-100 mt-2">Сохранить</button>
             </form>
           </div>
-        </div>`, client.ID, htmlEscape(client.FullName), htmlEscape(client.CardCode), htmlEscape(client.Phone))
+        </div>
+        <div class="card mb-3 shadow-sm border-warning">
+          <div class="card-header bg-warning text-dark"><h2 class="h6 mb-0">⚙️ Режим скидки по КГ</h2></div>
+          <div class="card-body">
+            <form method="post" action="/clients/view?id=%d">
+              <input type="hidden" name="action" value="update_discount">
+              <div class="mb-2">
+                <label class="form-label small">Тип скидки</label>
+                <select name="discount_mode" class="form-select" onchange="document.getElementById('fixedRateGroup_%d').style.display=this.value==='fixed'?'block':'none'">
+                  <option value="standard" %s>Стандартный (по градации КГ)</option>
+                  <option value="fixed" %s>Фиксированный (X баллов за кг)</option>
+                </select>
+              </div>
+              <div class="mb-2" id="fixedRateGroup_%d" style="display:%s">
+                <label class="form-label small">Баллов за 1 кг</label>
+                <input type="number" name="fixed_rate" min="1" value="%d" class="form-control">
+              </div>
+              <button type="submit" class="btn btn-warning w-100">Сохранить режим</button>
+            </form>
+          </div>
+        </div>`,
+			client.ID, htmlEscape(client.FullName), htmlEscape(client.CardCode), htmlEscape(client.Phone),
+			client.ID, client.ID, selStd, selFixed, client.ID, showFixed, client.FixedRate)
 	}
 
 	histHTML := ""
@@ -1271,6 +1336,7 @@ func (a *App) handleClientView(w http.ResponseWriter, r *http.Request, sess *Ses
               <li class="list-group-item d-flex justify-content-between"><span class="text-muted">Код:</span><strong>%s</strong></li>
               <li class="list-group-item d-flex justify-content-between"><span class="text-muted">Тел:</span><strong>%s</strong></li>
               <li class="list-group-item d-flex justify-content-between align-items-center"><span class="text-muted">Баланс:</span><span class="badge bg-success rounded-pill fs-5">%d</span></li>
+              <li class="list-group-item d-flex justify-content-between"><span class="text-muted">Скидка:</span><strong>%s</strong></li>
             </ul>
           </div>
         </div>
@@ -1302,7 +1368,7 @@ func (a *App) handleClientView(w http.ResponseWriter, r *http.Request, sess *Ses
 </html>
 `, htmlEscape(client.FullName),
 		msgHTML,
-		htmlEscape(client.FullName), client.ID, htmlEscape(client.CardCode), htmlEscape(client.Phone), client.CurrentPoints,
+		htmlEscape(client.FullName), client.ID, htmlEscape(client.CardCode), htmlEscape(client.Phone), client.CurrentPoints, discountLabel,
 		editForm, histHTML,
 		client.CurrentPoints, client.CurrentPoints)
 }
@@ -1405,7 +1471,7 @@ func (a *App) deleteSession(sid string) {
 
 func searchClient(ctx context.Context, code, phone string) (*Client, error) {
 	var c Client
-	q := `SELECT id, card_code, full_name, phone_number, current_points FROM clients WHERE `
+	q := `SELECT id, card_code, full_name, phone_number, current_points, discount_mode, fixed_rate FROM clients WHERE `
 	if code != "" {
 		q += `card_code=$1`
 	} else {
@@ -1413,7 +1479,7 @@ func searchClient(ctx context.Context, code, phone string) (*Client, error) {
 		code = phone
 	}
 	err := db.QueryRow(ctx, q, code).
-		Scan(&c.ID, &c.CardCode, &c.FullName, &c.Phone, &c.CurrentPoints)
+		Scan(&c.ID, &c.CardCode, &c.FullName, &c.Phone, &c.CurrentPoints, &c.DiscountMode, &c.FixedRate)
 	if err != nil {
 		if strings.Contains(err.Error(), "no rows") {
 			return nil, nil
@@ -1426,8 +1492,8 @@ func searchClient(ctx context.Context, code, phone string) (*Client, error) {
 func getClientByID(ctx context.Context, id int64) (*Client, error) {
 	var c Client
 	err := db.QueryRow(ctx,
-		`SELECT id, card_code, full_name, phone_number, current_points FROM clients WHERE id=$1`, id).
-		Scan(&c.ID, &c.CardCode, &c.FullName, &c.Phone, &c.CurrentPoints)
+		`SELECT id, card_code, full_name, phone_number, current_points, discount_mode, fixed_rate FROM clients WHERE id=$1`, id).
+		Scan(&c.ID, &c.CardCode, &c.FullName, &c.Phone, &c.CurrentPoints, &c.DiscountMode, &c.FixedRate)
 	if err != nil {
 		if strings.Contains(err.Error(), "no rows") {
 			return nil, nil
@@ -1458,10 +1524,13 @@ func getClientHistory(ctx context.Context, id int64, limit int) ([]Transaction, 
 	return res, nil
 }
 
-func calculatePointsFromKg(kg int) int {
-	// Новая градация:
-	// < 25 кг  -> 0 (ошибку покажем выше по коду)
-	// 25–124   -> 0.5 балла за кг (целые баллы: 1 балл за 2 кг)
+func calculatePointsFromKg(kg int, client *Client) int {
+	if client.DiscountMode == "fixed" {
+		return kg * client.FixedRate
+	}
+	// Стандартная градация:
+	// < 25 кг  -> 0
+	// 25–124   -> 0.5 балла за кг (1 балл за 2 кг)
 	// 125–499  -> 1 балл за кг
 	// 500–999  -> 2 балла за кг
 	// >= 1000  -> 3 балла за кг
@@ -1578,6 +1647,13 @@ func updateClientData(ctx context.Context, cid int64, s *Session, f, c, p, ip, u
 	}
 
 	return nil, tx.Commit(ctx)
+}
+
+func updateClientDiscount(ctx context.Context, clientID int64, mode string, rate int) error {
+	_, err := db.Exec(ctx,
+		`UPDATE clients SET discount_mode=$1, fixed_rate=$2 WHERE id=$3`,
+		mode, rate, clientID)
+	return err
 }
 
 func htmlEscape(s string) string {
