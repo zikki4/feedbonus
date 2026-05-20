@@ -1208,8 +1208,12 @@ func (a *App) handleClientView(w http.ResponseWriter, r *http.Request, sess *Ses
 	history, _ := getClientHistory(r.Context(), id, 20)
 
 	discountLabel := "Стандартный"
+	cardBorder := "border-primary"
+	cardHeader := "bg-primary text-white"
 	if client.DiscountMode == "fixed" {
 		discountLabel = fmt.Sprintf("Фикс. %d бал/кг", client.FixedRate)
+		cardBorder = "border-warning"
+		cardHeader = "text-dark"
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -1326,8 +1330,8 @@ func (a *App) handleClientView(w http.ResponseWriter, r *http.Request, sess *Ses
     %s
     <div class="row">
       <div class="col-lg-4 mb-4">
-        <div class="card mb-3 shadow-sm border-primary">
-          <div class="card-header bg-primary text-white text-center py-3">
+        <div class="card mb-3 shadow-sm %s">
+          <div class="card-header %s text-center py-3" style="%s">
              <h1 class="h3 mb-0">%s</h1>
              <div class="mt-1 opacity-75">ID: %d</div>
           </div>
@@ -1368,7 +1372,7 @@ func (a *App) handleClientView(w http.ResponseWriter, r *http.Request, sess *Ses
 </html>
 `, htmlEscape(client.FullName),
 		msgHTML,
-		htmlEscape(client.FullName), client.ID, htmlEscape(client.CardCode), htmlEscape(client.Phone), client.CurrentPoints, discountLabel,
+		cardBorder, cardHeader, goldenStyle(client.DiscountMode), htmlEscape(client.FullName), client.ID, htmlEscape(client.CardCode), htmlEscape(client.Phone), client.CurrentPoints, discountLabel,
 		editForm, histHTML,
 		client.CurrentPoints, client.CurrentPoints)
 }
@@ -1654,6 +1658,13 @@ func updateClientDiscount(ctx context.Context, clientID int64, mode string, rate
 		`UPDATE clients SET discount_mode=$1, fixed_rate=$2 WHERE id=$3`,
 		mode, rate, clientID)
 	return err
+}
+
+func goldenStyle(mode string) string {
+	if mode == "fixed" {
+		return "background: linear-gradient(135deg, #f6d365 0%, #fda085 100%);"
+	}
+	return ""
 }
 
 func htmlEscape(s string) string {
